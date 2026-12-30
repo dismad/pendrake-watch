@@ -13,22 +13,14 @@ serde_json = "1"
 anyhow = "1"
 tracing = "0.1"
 
-# Lazy gRPC connect so opening a wallet works offline: GrpcIndexer::new defers the
-# connection to the first RPC instead of dialing at construction. zingolib's stable-auz
-# carries the same patch, but Cargo ignores [patch] from non-root manifests, so we
-# mirror it here for our own build (auzum197/zingo-common#1).
+# Keep the lightwallet-protocol patch if you still need Ironwood tree fields
+# beyond what 9.0 RC ships. Remove it if the build no longer needs it.
 [patch.crates-io]
-# Ironwood (NU6.3) proto fields. Published 0.3.0 lacks them; this rev has the
-# .proto sources. Consumers must enable `rebuild-proto` (needs protoc).
 lightwallet-protocol = { git = "https://github.com/zingolabs/lightwallet-protocol-rust", rev = "9bdfdc77eb283f2a3d26c27100cc2ac90148cd93" }
 
-# Lazy gRPC connect (auzum197 patch)
-zingo-netutils = { git = "https://github.com/auzum197/zingo-common", branch = "dev" }
+# Optional: keep the auzum197 lazy-connect patch if zl-netutils 8.x doesn't have it yet.
+# zingo-netutils = { git = "https://github.com/auzum197/zingo-common", branch = "dev" }
 
-# Release tuning for the daemon, which carries the zingolib engine and runs the
-# sync loop, so it's tuned for runtime speed (opt-level 3) rather than size.
-# panic stays "unwind" on purpose: the daemon is long-lived and drives Tokio
-# tasks, and unwinding keeps a panic in one task from aborting the whole process.
 [profile.release]
 opt-level = 3
 lto = "fat"

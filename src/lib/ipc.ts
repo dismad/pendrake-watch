@@ -153,6 +153,7 @@ export type WalletSummary = {
   network: Network;
   birthdayHeight: number;
   active: boolean;
+  encrypted: boolean;
 };
 
 // The public mainnet default: zec.rocks auto-routes to a nearby region.
@@ -319,6 +320,10 @@ export function listWallets(): Promise<WalletSummary[]> {
   return invoke("list_wallets");
 }
 
+export function syncAllWallets(): Promise<void> {
+  return invoke("sync_all_wallets");
+}
+
 export function selectWallet(id: string): Promise<WalletState> {
   return invoke("select_wallet", { id });
 }
@@ -383,6 +388,7 @@ export type SyncEvent =
   | { event: "progress"; status: SyncStatus; batches: BatchProgress[] }
   | { event: "batchDone"; batch: BatchSummary }
   | { event: "finished"; status: SyncStatus }
+  | { event: "aggregateProgress"; synced: number; total: number }
   | {
       event: "transaction";
       txid: string;

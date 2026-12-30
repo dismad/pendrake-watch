@@ -16,6 +16,7 @@ import {
 	listWallets,
 	removeWallet,
 	selectWallet,
+	syncAllWallets,
 	setWalletLabel,
 	type SyncStatus,
 	type WalletState,
@@ -351,6 +352,22 @@ function WalletCard({
 					className="app-wallet-menu absolute inset-x-0 top-full z-20 mt-1.5 max-h-80 overflow-x-hidden overflow-y-auto rounded-xl border border-white/10 bg-[#12141c] p-1.5 shadow-xl"
 					role="listbox"
 				>
+					<button
+						type="button"
+						onClick={async () => {
+							try {
+								await syncAllWallets();
+								setOpen(false);
+								navigate({ to: "/aggregate" });
+							} catch (err) {
+								toast.error(String(err));
+							}
+						}}
+						className="flex w-full items-center gap-2.5 rounded-lg bg-brand/20 px-2.5 py-2.5 text-left text-xs hover:bg-brand/30"
+					>
+						<span className="flex size-6 items-center justify-center rounded-full bg-brand/30 text-sm">∑</span>
+						<span className="font-medium">All wallets</span>
+					</button>
 					{wallets.length === 0 ? (
 						<p className="px-3 py-2 text-xs text-white/50">No wallets</p>
 					) : (

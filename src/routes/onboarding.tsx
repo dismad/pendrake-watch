@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import {
 	IconCalendar,
@@ -50,6 +50,7 @@ type Draft = {
 	ufvk: string;
 	syncMode: SyncMode;
 	date: string;
+	noPassword: boolean;
 	height: string;
 	indexerUri: string;
 	password: string;
@@ -63,6 +64,7 @@ const INITIAL: Draft = {
 	height: "",
 	indexerUri: "",
 	password: "",
+	noPassword: false,
 	confirm: "",
 };
 
@@ -139,7 +141,7 @@ export function OnboardingPage() {
 				network,
 				// First onboarding sets the global passphrase (docs/adr/0003). A
 				// post-Replace import omits it so the daemon reuses the held one.
-				passphrase: sessionHeld ? undefined : draft.password,
+				passphrase: sessionHeld || draft.noPassword ? undefined : draft.password,
 			});
 			navigate({ to: "/dashboard" });
 		} catch (e) {
@@ -360,6 +362,7 @@ function ImportStep({
 							/>
 						)}
 					</div>
+					<QrScanButton onScan={(text) => set("ufvk", text)} />
 				</label>
 				<UfvkFeedback identity={identity} />
 			</div>
@@ -699,7 +702,7 @@ function PasswordStep({
 	onSubmit: () => void;
 }) {
 	const score = strength(draft.password);
-	const matches = draft.password.length > 0 && draft.password === draft.confirm;
+	const matches = draft.noPassword || (draft.password.length > 0 && draft.password === draft.confirm);
 
 	return (
 		<>
@@ -734,6 +737,16 @@ function PasswordStep({
 					{error}
 				</p>
 			)}
+
+			<label className="flex items-center gap-2 text-sm text-white/60">
+				<input
+					type="checkbox"
+					checked={draft.noPassword}
+					onChange={(e) => set("noPassword", e.target.checked)}
+					className="size-4 rounded border-white/20 bg-white/5"
+				/>
+				No password (wallet stored in plaintext)
+			</label>
 
 			<div className="flex items-center gap-3">
 				<BackButton onClick={onBack} />
@@ -824,5 +837,53 @@ function BackButton({ onClick }: { onClick: () => void }) {
 		>
 			Back
 		</button>
+	);
+}
+function QrScanButton({ onScan }: { onScan: (text: string) => void }) {
+	const fileRef = useRef<HTMLInputElement>(null);
+	const [error, setError] = useState<string | null>(null);
+
+	async function onFile(e: React.ChangeEvent<HTMLInputElement>) {
+		const file = e.target.files?.[0];
+		if (!file) return;
+		setError(null);
+		try {
+			const jsQR = (await import("jsqr")).default;
+			const bitmap = await createImageBitmap(file);
+			const canvas = document.createElement("canvas");
+			canvas.width = bitmap.width;
+			canvas.height = bitmap.height;
+			const ctx = canvas.getContext("2d");
+			if (!ctx) return;
+			ctx.drawImage(bitmap, 0, 0);
+			const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+			const code = jsQR(imageData.data, imageData.width, imageData.height);
+			if (code && code.data) {
+				onScan(code.data);
+			} else {
+				setError("No QR code found in image");
+			}
+		} catch {
+			setError("Failed to read image");
+		}
+	}
+
+	return (
+		<div className="mt-2 flex flex-col gap-2">
+			<button
+				type="button"
+				onClick={() => fileRef.current?.click()}
+				className="flex items-center gap-2 text-sm text-white/60 hover:text-white"
+			>
+				<svg className="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+					<rect x="3" y="3" width="18" height="18" rx="2" />
+					<circle cx="8.5" cy="8.5" r="1.5" />
+					<path d="M21 15l-5-5L5 21" />
+				</svg>
+				Upload QR image
+			</button>
+			<input ref={fileRef} type="file" accept="image/*,.png,.jpg,.jpeg,.gif,.webp" onChange={onFile} className="hidden" />
+			{error && <p className="text-sm text-red-400">{error}</p>}
+		</div>
 	);
 }

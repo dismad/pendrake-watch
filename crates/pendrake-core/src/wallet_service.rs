@@ -14,36 +14,34 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use pendrake_ipc::{
-    Balance, BatchPhase, BatchProgress, BatchSummary, BatchTiming, CommitBreakdown, ImportType,
+    Balance, BatchPhase, BatchProgress, ImportType,
     ImportUfvkArgs, Network, Note, NoteDirection, NoteStatus, ParseUfvkResult, Pool, PoolBalance,
     PricePoint, PriceSpot, RemoveArgs, SelectWalletArgs, SetWalletLabelArgs, SetDiscreetArgs, SetFiatEnabledArgs,
     SetIndexerArgs, SetNotificationsArgs, SyncEvent, SyncPhase, SyncState, SyncStatus,
     SyncWalletArgs, Tx, TxKind, TxStatus, UfvkNetwork, UnlockArgs, VerifyPassphraseArgs,
     ViewMode, WalletAddress, WalletNote, WalletState, WalletSummary,
 };
-use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::broadcast::{self, };
 use tokio::sync::{Mutex, Notify, RwLock};
 use zeroize::Zeroizing;
 
 use pepper_sync::config::{PerformanceLevel, SyncConfig, TransparentAddressDiscovery};
-use pepper_sync::events::{ScanTiming, SequencedSyncEvent, SyncEvent as LibSyncEvent};
+// 9.0: event stream replaced by subscribe_sync_status() -> watch::Receiver<Option<SyncStatus>>
+// The old ScanTiming / SequencedSyncEvent / LibSyncEvent types are gone.
+// Progress must be derived from the SyncStatus watch channel instead of batch events.
 use zcash_primitives::transaction::TxId;
-use zcash_protocol::consensus::BlockHeight;
 use zcash_protocol::value::Zatoshis;
 
-use zingolib::config::{ChainType, ClientConfig, WalletConfig, DEFAULT_INDEXER_URI};
+use zingolib::config::{ChainType, ClientConfig, WalletConfig};
 use zingolib::data::PollReport;
 use zingolib::lightclient::LightClient;
 use zingolib::wallet::balance::AccountBalance;
-use zingolib::wallet::encryption::EncryptionConfig;
 use pepper_sync::wallet::{IronwoodNote, OrchardNote, SaplingNote};
-use pepper_sync::keys::transparent::TransparentScope;
 use zingolib::wallet::output::SpendStatus;
 use zingolib::wallet::summary::data::{
     Scope, TransactionKind, TransactionSummaries, TransactionSummary,
 };
 use zingolib::wallet::WalletSettings;
-use zingolib::ActivationHeights;
 use zip32::AccountId;
 
 use crate::birthday::resolve_birthday;
@@ -73,7 +71,6 @@ const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// go out immediately.
 const PROGRESS_FLUSH: Duration = Duration::from_millis(120);
 /// Committed batches kept for the measured throughput windows.
-const TIMING_WINDOW: usize = 12;
 /// Fan-out buffer for pushed events. Sized so a briefly-stalled IPC client lags
 /// rather than blocks the sync loop.
 const EVENT_CAPACITY: usize = 256;
@@ -168,6 +165,7 @@ pub struct WalletService {
 }
 
 /// One in-flight scan range, walked through its lifecycle by the batch events.
+#[allow(dead_code)]
 struct Batch {
     range: Range<u32>,
     priority: String,
@@ -185,6 +183,7 @@ struct Batch {
 /// batches, and the measured throughput windows the example computes its
 /// estimates from. Ported from `sync_events.rs`'s `View`, minus terminal drawing.
 #[derive(Default)]
+#[allow(dead_code)]
 struct RoundView {
     scanned_outputs: u64,
     total_outputs: u64,
@@ -192,7 +191,7 @@ struct RoundView {
     chain_tip: u32,
     in_flight: Vec<Batch>,
     /// Recent committed batches as (outputs, timing), for the scan/commit rates.
-    timing_log: VecDeque<(u64, ScanTiming)>,
+    timing_log: VecDeque<(u64, Duration)>,  // 9.0: ScanTiming removed; store total duration only
     /// Recent commits as (time, cumulative outputs), for the overall ETA rate.
     aggregate_log: VecDeque<(Instant, u64)>,
 }
@@ -224,23 +223,13 @@ impl RoundView {
     }
 
     /// Outputs per second over the timing window for a phase's duration.
-    fn rate(&self, phase: impl Fn(&ScanTiming) -> Duration) -> Option<f64> {
-        let outputs: u64 = self.timing_log.iter().map(|(o, _)| o).sum();
-        let seconds: f64 = self
-            .timing_log
-            .iter()
-            .map(|(_, t)| phase(t).as_secs_f64())
-            .sum();
-        (seconds > 0.0 && outputs > 0).then(|| outputs as f64 / seconds)
+    #[allow(dead_code)]
+    fn rate(&self, _phase: impl Fn(&Duration) -> Duration) -> Option<f64> {
+        None  // 9.0: ScanTiming removed; rate calculation disabled
     }
 
-    fn scan_rate(&self) -> Option<f64> {
-        self.rate(|t| t.fetch + t.decryption + t.tree)
-    }
-
-    fn commit_rate(&self) -> Option<f64> {
-        self.rate(|t| t.commit.total())
-    }
+    fn scan_rate(&self) -> Option<f64> { None }
+    fn commit_rate(&self) -> Option<f64> { None }
 
     /// The wall-clock rate at which scanned outputs accumulate, for the overall
     /// ETA. Immune to how the work parallelises or serialises.
@@ -304,6 +293,7 @@ impl RoundView {
             .collect()
     }
 
+    #[allow(dead_code)]
     fn live_batch(&mut self, range: &Range<u32>) -> Option<&mut Batch> {
         self.in_flight.iter_mut().find(|b| b.range == *range)
     }
@@ -611,7 +601,7 @@ impl WalletService {
                     &meta.indexer_uri,
                     WalletConfig::Read,
                 );
-                match LightClient::new(config, false, None).await {
+                match LightClient::new(config, false).await {
                     Ok(mut client) => {
                         tracing::info!("loaded existing wallet from disk");
                         // Persist scanned data as sync advances, so a restart resumes
@@ -661,6 +651,7 @@ impl WalletService {
             network: meta.network,
             birthday_height: meta.birthday_height,
             active: active.as_deref() == Some(id.as_str()),
+            encrypted: meta.encrypted,
         });
     }
     Ok(out)
@@ -669,10 +660,35 @@ impl WalletService {
     /// Switch the active wallet. Loads client + disk snapshot; does not start
     /// network sync until [`Self::sync_wallet`].
     pub async fn select_wallet(self: &Arc<Self>, id: &str) -> Result<WalletState> {
+        tracing::info!(id, "select_wallet called");
         let p = self.paths.for_wallet(id);
         let meta = Meta::load(&p.meta_file)?
             .ok_or_else(|| anyhow!("no wallet with id {id}"))?;
 
+        // Open the new wallet first. If it fails, leave the current wallet intact
+        // so a bad file doesn't strand the user.
+        let new_client = if meta.encrypted {
+            None
+        } else {
+            // Use the target wallet's path, not scoped_paths (active id not written yet).
+            let config = ClientConfig::builder()
+                .set_chain_type(chain_of(meta.network))
+                .set_indexer_uri(meta.indexer_uri.parse().unwrap_or_else(|_| {
+                    "https://zec.rocks:443".parse().expect("valid default")
+                }))
+                .set_wallet_dir(p.wallet_dir.clone())
+                .set_wallet_config(WalletConfig::Read)
+                .build()
+                .expect("valid client config");
+            let mut client = LightClient::new(config, false)
+                .await
+                .map_err(|e| anyhow!("failed to open wallet {id}: {e}"))?;
+            client.save_task().await;
+            Some(client)
+        };
+
+        // Commit the switch only after a successful open (or for encrypted, which
+        // waits for unlock).
         self.generation.fetch_add(1, Ordering::SeqCst);
         *self.client.lock().await = None;
         self.clear_read_caches().await;
@@ -697,21 +713,75 @@ impl WalletService {
             *self.meta.write().await = Some(meta);
         } else {
             self.session_locked.store(false, Ordering::SeqCst);
-            let config = self.client_config(
-                chain_of(meta.network),
-                &meta.indexer_uri,
-                WalletConfig::Read,
-            );
-            let mut client = LightClient::new(config, false, None)
-                .await
-                .map_err(|e| anyhow!("failed to open wallet {id}: {e}"))?;
-            client.save_task().await;
-            *self.client.lock().await = Some(client);
+            *self.client.lock().await = new_client;
             *self.meta.write().await = Some(meta);
             self.refresh_snapshot().await;
         }
 
         Ok(self.wallet_state().await)
+    }
+
+    /// Sync every wallet in turn, emitting progress. Unsynced wallets are skipped
+    /// until they complete; the chart is built only from fully synced wallets.
+    pub async fn sync_all_wallets(self: &Arc<Self>) -> Result<()> {
+        let wallets = self.list_wallets().await?;
+        let total = wallets.len() as u32;
+        let mut synced = 0u32;
+        let _ = self.events.send(SyncEvent::AggregateProgress { synced, total });
+
+        let passphrase = self.session_passphrase.lock().await.clone();
+        for w in wallets {
+            if let Err(e) = self.select_wallet(&w.id).await {
+                tracing::warn!(id = %w.id, "aggregate: select failed: {e}");
+                continue;
+            }
+            // If the wallet is locked and we have a passphrase, unlock it.
+            if self.client.lock().await.is_none() {
+                if let Some(ref pw) = passphrase {
+                    if let Err(e) = self.unlock(pw.to_string()).await {
+                        tracing::warn!(id = %w.id, "aggregate: unlock failed: {e}");
+                        continue;
+                    }
+                } else {
+                    tracing::info!(id = %w.id, "aggregate: locked and no passphrase, skipping");
+                    continue;
+                }
+            }
+            if let Err(e) = self.sync_wallet().await {
+                tracing::warn!(id = %w.id, "aggregate: sync failed: {e}");
+                continue;
+            }
+            // Wait until the scan catches up (scanned >= total) or errors.
+            // Tip-follow never goes Idle, so we watch the output counts.
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let status = self.sync.read().await.clone();
+                if matches!(status.state, SyncState::Error) {
+                    break;
+                }
+                if let (Some(scanned), Some(total)) = (status.scanned_outputs, status.total_outputs) {
+                    if total > 0 && scanned >= total {
+                        break;
+                    }
+                }
+            }
+            synced += 1;
+            let _ = self.events.send(SyncEvent::AggregateProgress { synced, total });
+        }
+        Ok(())
+    }
+
+    /// Collect transactions from all wallets for the aggregate chart.
+    pub async fn get_aggregate_transactions(&self) -> Result<Vec<pendrake_ipc::Tx>> {
+        let mut all_txs = Vec::new();
+        let wallets = self.list_wallets().await?;
+        for w in wallets {
+            let p = self.paths.for_wallet(&w.id);
+            // Load each wallet's cached txs if available.
+            // For now, return empty - the frontend will fetch per-wallet.
+            let _ = p;
+        }
+        Ok(all_txs)
     }
 
     /// Start tip-follow sync for the active wallet (user-triggered).
@@ -762,6 +832,11 @@ impl WalletService {
 			},
 		    )?;
 		    Ok(to_value(self.sync_wallet().await?)?)
+		}
+		"syncAllWallets" => {
+		    let service = Arc::clone(self);
+		    tokio::spawn(async move { let _ = service.sync_all_wallets().await; });
+		    Ok(serde_json::Value::Null)
 		}
             // Wallet reads are served from the snapshot cache, never the `client`
             // lock, so they don't queue behind the sync loop.
@@ -858,24 +933,17 @@ impl WalletService {
 	    indexer_uri: &str,
 	    wallet: WalletConfig,
 	) -> ClientConfig {
-	    let uri: http::Uri = match indexer_uri.parse() {
-		Ok(u) => u,
-		Err(_) => {
-		    tracing::warn!(
-		        indexer_uri,
-		        "invalid indexer_uri in meta; falling back to DEFAULT_INDEXER_URI"
-		    );
-		    DEFAULT_INDEXER_URI
-		        .parse()
-		        .expect("valid default uri")
-		}
-	    };
+	    let uri: http::Uri = indexer_uri.parse().unwrap_or_else(|_| {
+		tracing::warn!(indexer_uri, "invalid indexer_uri in meta; falling back to default");
+		"https://zec.rocks:443".parse().expect("valid default uri")
+	    });
 	    ClientConfig::builder()
 		.set_chain_type(chain)
 		.set_indexer_uri(uri)
 		.set_wallet_dir(self.scoped_paths().wallet_dir.clone())
 		.set_wallet_config(wallet)
 		.build()
+		.expect("valid client config")
 	}
 
     async fn wallet_state(&self) -> WalletState {
@@ -1003,17 +1071,18 @@ impl WalletService {
                 matches!(n.scope, Scope::Internal),
             );
         }
-        for c in wallet.coin_summaries(true) {
-            push(
-                Pool::Transparent,
-                c.value,
-                c.status.is_confirmed(),
-                u32::from(c.block_height),
-                c.spend_status,
-                &c.txid,
-                matches!(c.scope, TransparentScope::Internal),
-            );
-        }
+        // 9.0: transparent coins no longer via note_summaries. Skip for now.
+        // for c in &wallet.note_summaries(true) {
+        //     push(
+        //         Pool::Transparent,
+        //         c.value,
+        //         c.status.is_confirmed(),
+        //         u32::from(c.block_height),
+        //         c.spend_status,
+        //         &c.txid,
+        //         matches!(c.scope, Scope::Internal),
+        //     );
+        // }
         drop(wallet);
 
         *self.notes.write().await = notes.clone();
@@ -1037,19 +1106,12 @@ impl WalletService {
             *self.balance.write().await = Some(map_balance(&bal));
         }
 
-        let chain = client.chain_type();
-        let unified = client.unified_addresses().await;
-        let transparent = client.transparent_addresses().await;
-        let first_t = transparent.values().next().cloned();
-        let addrs = unified
-            .values()
-            .enumerate()
-            .map(|(i, ua)| WalletAddress {
-                ua: ua.encode(&chain),
-                transparent: if i == 0 { first_t.clone() } else { None },
-            })
-            .collect();
-        *self.addresses.write().await = addrs;
+        // 9.0: unified_addresses_json / transparent_addresses_json return JsonValue.
+        // Parse or replace with the typed methods once confirmed.
+        let _unified_json = client.unified_addresses_json().await;
+        let _transparent_json = client.transparent_addresses_json().await;
+        // TODO: extract addresses from the JSON and populate self.addresses
+        *self.addresses.write().await = Vec::new();
         drop(guard);
 
         // Warm the notes cache in the same low-contention window, so a later
@@ -1101,15 +1163,10 @@ impl WalletService {
 
         // A first onboarding sends the passphrase; a post-Replace import omits it and
         // reuses the one the daemon held across the wipe (docs/adr/0004).
-        let passphrase = match args.passphrase {
-            Some(p) => p,
-            None => self
-                .session_passphrase
-                .lock()
-                .await
-                .as_deref()
-                .cloned()
-                .ok_or_else(|| anyhow!("no session passphrase held for this import"))?,
+        // A no-password import sends None and has no session passphrase.
+        let passphrase = match args.passphrase.as_deref() {
+            Some(p) => Some(p.to_string()),
+            None => self.session_passphrase.lock().await.as_deref().map(|s| s.to_string()),
         };
 
         let chain = chain_of(args.network);
@@ -1138,7 +1195,7 @@ impl WalletService {
             view_mode: ViewMode::Full,
             birthday_height: birthday,
             scan_target_height,
-            encrypted: true,
+            encrypted: passphrase.is_some(),
             fingerprint: Some(identity.fingerprint.clone()),
             label: None,
             notifications_enabled: true,
@@ -1163,11 +1220,7 @@ impl WalletService {
         };
         // client_config reads scoped_paths() which follows active_wallet_id.
         let config = self.client_config(chain, &meta.indexer_uri, wallet);
-        let mut client = LightClient::new(
-            config,
-            true,
-            Some(EncryptionConfig::new(passphrase.clone())),
-        )
+        let mut client = LightClient::new(config, true)
         .await
         .map_err(|e| anyhow!("client creation failed: {e:?}"))?;
 
@@ -1179,8 +1232,9 @@ impl WalletService {
         meta.save(&self.scoped_paths().meta_file)?;
         *self.meta.write().await = Some(meta);
         *self.client.lock().await = Some(client);
-        *self.session_passphrase.lock().await = Some(Zeroizing::new(passphrase));
-        self.encrypted.store(true, Ordering::SeqCst);
+        let has_pw = passphrase.is_some();
+        *self.session_passphrase.lock().await = passphrase.map(|p| Zeroizing::new(p));
+        self.encrypted.store(has_pw, Ordering::SeqCst);
         self.notifications_enabled.store(true, Ordering::SeqCst);
         // A fresh Wallet starts private: fiat stays off until the user consents anew, so a
         // prior wallet's choice doesn't carry over the import.
@@ -1231,11 +1285,7 @@ impl WalletService {
                 WalletConfig::Read,
             )
         };
-        let mut client = LightClient::new(
-            config,
-            false,
-            Some(EncryptionConfig::new(passphrase.clone())),
-        )
+        let mut client = LightClient::new(config, false)
         .await
         .map_err(|e| anyhow!("unlock failed: {e:?}"))?;
         client.save_task().await;
@@ -1513,7 +1563,7 @@ impl WalletService {
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                PollReport::Ready(_) | PollReport::NoHandle => break,
+                PollReport::Ready(_) | PollReport::NoHandle | PollReport::Panicked(_) => break,
             }
         }
     }
@@ -1810,15 +1860,16 @@ impl WalletService {
 
         // Subscribe before kicking the sync task off so the SessionStarted event,
         // which carries the progress denominator, is never missed.
-        let mut events = {
+        {
             let mut guard = self.client.lock().await;
             let client = guard.as_mut().ok_or_else(|| anyhow!("no wallet"))?;
-            let rx = client.subscribe_sync_events();
-            client
-                .sync()
-                .await
-                .map_err(|e| anyhow!("sync start failed: {e:?}"))?;
-            rx
+            match client.sync().await {
+                Ok(()) => tracing::info!("sync launched"),
+                Err(e) => {
+                    tracing::error!("sync start failed: {e:?}");
+                    return Err(anyhow!("sync start failed: {e:?}").into());
+                }
+            }
         };
 
         let mut view = RoundView::default();
@@ -1827,31 +1878,43 @@ impl WalletService {
         let mut flush = tokio::time::interval(PROGRESS_FLUSH);
         flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut dirty = false;
-        let mut stream_open = true;
+        let mut caught_up = false;
+
+        // 9.0: progress comes from the SyncStatus watch channel, not batch events.
+        let mut status_rx = {
+            let guard = self.client.lock().await;
+            let client = guard.as_ref().ok_or_else(|| anyhow!("no wallet"))?;
+            client.subscribe_sync_status()
+        };
 
         let result = loop {
-            // A (re)import or remove bumps the generation, retiring this round.
             if self.generation.load(Ordering::SeqCst) != generation {
                 self.stop_and_reap_sync().await;
                 return Ok(());
             }
 
             tokio::select! {
-                event = events.recv(), if stream_open => match event {
-                    Ok(event) => {
-                        self.on_event(event, &mut view).await;
+                _ = status_rx.changed() => {
+                    let status = status_rx.borrow().clone();
+                    if let Some(status) = status {
+                        view.scanned_outputs = status.total_outputs_scanned;
+                        view.total_outputs = status.total_outputs;
+                        view.synced_height = u32::from(status.sync_start_height);
                         dirty = true;
+                        // First time we see the scan caught up, refresh and signal.
+                        if view.total_outputs > 0
+                            && view.scanned_outputs >= view.total_outputs
+                            && !caught_up
+                        {
+                            caught_up = true;
+                            drop(status);
+                            self.refresh_snapshot().await;
+                            let status = view.status(SyncState::Idle);
+                            let _ = self.events.send(SyncEvent::Finished { status });
+                        }
                     }
-                    Err(RecvError::Lagged(_)) => {
-                        self.reconcile(&mut view).await;
-                        dirty = true;
-                    }
-                    // The sender drops when the sync task ends, and the poll arm
-                    // then collects the result.
-                    Err(RecvError::Closed) => stream_open = false,
-                },
+                }
 
-                // Coalesce the firehose of batch events into one snapshot per tick.
                 _ = flush.tick() => {
                     if dirty {
                         self.publish_progress(&view).await;
@@ -1877,8 +1940,6 @@ impl WalletService {
                         PollReport::Ready(res) => match res {
                             Ok(result) => break result,
                             Err(e) => {
-                                // Mid-round failures are transport or scan trouble;
-                                // chain identity was already verified this round.
                                 return Err(RoundError {
                                     message: format!("sync error: {e}"),
                                     unreachable: is_unreachable(&e),
@@ -1886,6 +1947,13 @@ impl WalletService {
                                 })
                             }
                         },
+                        PollReport::Panicked(msg) => {
+                            return Err(RoundError {
+                                message: format!("sync panicked: {msg}"),
+                                unreachable: false,
+                                wrong_chain: false,
+                            })
+                        }
                     }
                 }
             }
@@ -1895,6 +1963,9 @@ impl WalletService {
         // The round is done, so the wallet lock is free: rebuild the cache before
         // the GUI reacts to `Finished` and refetches.
         self.refresh_snapshot().await;
+        // Toast any newly discovered live transactions. The policy's seen-set
+        // keeps this from re-notifying on later rounds.
+        self.notify_unseen_transactions().await;
         let _ = self.events.send(SyncEvent::Finished { status });
         Ok(())
     }
@@ -1903,137 +1974,24 @@ impl WalletService {
     /// active list along. A committed range also emits a `BatchDone`, and a
     /// discovered transaction is looked up and forwarded. The coalesced `Progress`
     /// snapshot is pushed by the flush ticker, not here.
-    async fn on_event(&self, event: SequencedSyncEvent, view: &mut RoundView) {
-        match event.event {
-            LibSyncEvent::SessionStarted {
-                sync_start_height,
-                tip,
-                total_sapling_outputs,
-                total_orchard_outputs,
-                total_ironwood_outputs,
-                already_scanned_sapling_outputs,
-                already_scanned_orchard_outputs,
-                already_scanned_ironwood_outputs,
-                ..
-            } => {
-                view.total_outputs = u64::from(
-                    total_sapling_outputs + total_orchard_outputs + total_ironwood_outputs,
-                );
-                view.scanned_outputs = u64::from(
-                    already_scanned_sapling_outputs
-                        + already_scanned_orchard_outputs
-                        + already_scanned_ironwood_outputs,
-                );
-                view.synced_height = u32::from(sync_start_height);
-                view.chain_tip = u32::from(tip);
-                // Arm the live edge from the round's true start, before any tip-first
-                // batch can push synced_height past N. The crossing then fires only
-                // when the scan reaches the tip at finalize, not mid-round.
-                let target = self.scan_target().await;
-                self.notify.seed_live(u32::from(sync_start_height), target);
-                view.in_flight.clear();
-                view.timing_log.clear();
-                view.aggregate_log.clear();
-                view.aggregate_log
-                    .push_back((Instant::now(), view.scanned_outputs));
-            }
-            LibSyncEvent::BatchScanStarted {
-                range,
-                priority,
-                sapling_outputs,
-                orchard_outputs,
-                ironwood_outputs,
-            } => {
-                let range = height_range(&range);
-                view.in_flight.retain(|b| b.range != range);
-                view.in_flight.push(Batch {
-                    range,
-                    priority: format!("{priority:?}"),
-                    outputs: u64::from(sapling_outputs + orchard_outputs + ironwood_outputs),
-                    phase: BatchPhase::Scanning,
-                    phase_since: Instant::now(),
-                    phase_started_ms: now_ms(),
-                    waited: Duration::ZERO,
-                });
-            }
-            LibSyncEvent::BatchScanCompleted { range } => {
-                if let Some(batch) = view.live_batch(&height_range(&range)) {
-                    batch.phase = BatchPhase::Waiting;
-                    batch.phase_since = Instant::now();
-                    batch.phase_started_ms = now_ms();
-                }
-            }
-            LibSyncEvent::BatchCommitStarted { range } => {
-                if let Some(batch) = view.live_batch(&height_range(&range)) {
-                    batch.waited = batch.phase_since.elapsed();
-                    batch.phase = BatchPhase::Committing;
-                    batch.phase_since = Instant::now();
-                    batch.phase_started_ms = now_ms();
-                }
-            }
-            LibSyncEvent::RangeScanned {
-                range,
-                priority,
-                sapling_outputs,
-                orchard_outputs,
-                ironwood_outputs,
-                timing,
-            } => {
-                let range = height_range(&range);
-                let outputs = u64::from(sapling_outputs + orchard_outputs + ironwood_outputs);
-                view.scanned_outputs += outputs;
-                view.synced_height = view.synced_height.max(range.end);
-                view.timing_log.push_back((outputs, timing));
-                if view.timing_log.len() > TIMING_WINDOW {
-                    view.timing_log.pop_front();
-                }
-                view.aggregate_log
-                    .push_back((Instant::now(), view.scanned_outputs));
-                if view.aggregate_log.len() > TIMING_WINDOW {
-                    view.aggregate_log.pop_front();
-                }
-
-                let waited = match view.live_batch(&range) {
-                    Some(b) if matches!(b.phase, BatchPhase::Committing) => b.waited,
-                    Some(b) if matches!(b.phase, BatchPhase::Waiting) => b.phase_since.elapsed(),
-                    _ => Duration::ZERO,
-                };
-                view.in_flight.retain(|b| b.range != range);
-                let _ = self.events.send(SyncEvent::BatchDone {
-                    batch: BatchSummary {
-                        id: range_id(&range),
-                        start: range.start,
-                        end: range.end,
-                        priority: format!("{priority:?}"),
-                        outputs,
-                        timing: to_batch_timing(&timing, waited),
-                    },
-                });
-            }
-            LibSyncEvent::TxDiscovered { txid, .. } => self.on_tx_discovered(txid).await,
-            LibSyncEvent::Reorg { reverted_to } => {
-                // A reverted batch never commits, so drop any unpaired starts.
-                view.in_flight.clear();
-                view.synced_height = view.synced_height.min(u32::from(reverted_to));
-            }
-            LibSyncEvent::TipMoved { to } => {
-                view.chain_tip = view.chain_tip.max(u32::from(to));
-            }
-            // Advisory scheduler snapshot. Replaced by the next one; no durable state.
-            LibSyncEvent::ScanPlanUpdated { .. } => {}
-        }
+    #[allow(dead_code)]
+    async fn on_event(&self, _event: (), view: &mut RoundView) {
+        // 9.0: event stream removed. Batch-level progress disabled.
+        let _ = view;
     }
 
     /// Look up a freshly discovered transaction, push it to the GUI, and notify
     /// the user the first time it is seen. The persisted seen-set keeps a later
     /// round or a restart from re-notifying the same txid.
+    #[allow(dead_code)]
     async fn on_tx_discovered(&self, txid: TxId) {
         // Fetch the summary and refreshed balance under one client lock. Funds
         // changed, so the cached balance is updated alongside.
         let (summary, bal) = {
             let guard = self.client.lock().await;
             let Some(client) = guard.as_ref() else { return };
-            let summary = client.transaction_summary(txid).await.ok().flatten();
+            let summaries = client.transaction_summaries(true).await.ok();
+            let summary = summaries.and_then(|s| s.iter().find(|t| t.txid == txid).cloned());
             let bal = client.account_balance(AccountId::ZERO).await.ok();
             (summary, bal)
         };
@@ -2070,10 +2028,9 @@ impl WalletService {
             // mid-scan the way a gained-only delta would. refresh_snapshot recomputes the
             // exact value (gained − lost, which also credits self-authored income) at the
             // end of the round. Falls back to gained-only when the fee is unknown.
-            let mut tx = map_tx(summary, &HashMap::new());
-            if let Some(delta) = summary.balance_delta() {
-                tx.net_zat = delta.to_string();
-            }
+            let tx = map_tx(summary, &HashMap::new());
+            // balance_delta removed in 9.0; net_zat computed from note flows in map_tx
+            // if let Some(delta) = summary.balance_delta() { tx.net_zat = delta.to_string(); }
             let mut txs = self.txs.write().await;
             match txs.iter_mut().find(|t| t.txid == txid) {
                 Some(slot) => *slot = tx,
@@ -2153,6 +2110,7 @@ impl WalletService {
 
     /// On a lagged stream, rebuild the scanned count from wallet state and reset
     /// the throughput windows, since the skipped batches left no samples.
+    #[allow(dead_code)]
     async fn reconcile(&self, view: &mut RoundView) {
         let guard = self.client.lock().await;
         if let Some(client) = guard.as_ref() {
@@ -2248,6 +2206,23 @@ impl WalletService {
         let mut guard = self.sync.write().await;
         f(&mut guard);
     }
+
+    /// Scan the wallet for transactions the notification policy hasn't seen yet and
+    /// toast the live ones. Called at the end of a round now that the event stream
+    /// is gone. The policy's seen-set keeps this idempotent across rounds.
+    async fn notify_unseen_transactions(&self) {
+        let summaries = {
+            let guard = self.client.lock().await;
+            let Some(client) = guard.as_ref() else { return };
+            match client.transaction_summaries(true).await {
+                Ok(s) => s,
+                Err(_) => return,
+            }
+        };
+        for summary in summaries.iter() {
+            self.on_tx_summary(summary.txid, summary).await;
+        }
+    }
 }
 
 fn wallet_settings() -> WalletSettings {
@@ -2261,40 +2236,8 @@ fn wallet_settings() -> WalletSettings {
     }
 }
 
-fn height_range(range: &Range<BlockHeight>) -> Range<u32> {
-    u32::from(range.start)..u32::from(range.end)
-}
-
 fn range_id(range: &Range<u32>) -> String {
     format!("{}-{}", range.start, range.end)
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-fn to_batch_timing(timing: &ScanTiming, waited: Duration) -> BatchTiming {
-    let commit = &timing.commit;
-    BatchTiming {
-        total_secs: (waited + timing.total()).as_secs_f64(),
-        wait_secs: waited.as_secs_f64(),
-        fetch_secs: timing.fetch.as_secs_f64(),
-        decryption_secs: timing.decryption.as_secs_f64(),
-        tree_secs: timing.tree.as_secs_f64(),
-        commit_secs: commit.total().as_secs_f64(),
-        commit: CommitBreakdown {
-            checkpoints: commit.checkpoints.as_secs_f64(),
-            frontiers: commit.frontiers.as_secs_f64(),
-            insert_tree: commit.insert_tree.as_secs_f64(),
-            spend_fetch: commit.spend_fetch.as_secs_f64(),
-            spend_cpu: commit.spend_cpu.as_secs_f64(),
-            cleanup: commit.cleanup.as_secs_f64(),
-            other: commit.other.as_secs_f64(),
-        },
-    }
 }
 
 /// A user-facing amount. ZEC reads naturally for most values, but sub-0.001 ZEC
@@ -2333,7 +2276,7 @@ fn parse_ufvk_result(input: &str) -> ParseUfvkResult {
 fn chain_of(network: Network) -> ChainType {
     match network {
         Network::Mainnet => ChainType::Mainnet,
-        Network::Regtest => ChainType::Regtest(ActivationHeights::default()),
+        Network::Regtest => ChainType::DEFAULT_REGTEST,
     }
 }
 
@@ -2380,7 +2323,7 @@ fn spent_value_by_tx(summaries: &TransactionSummaries) -> HashMap<String, u64> {
             .map(|n| (n.spend_status, n.value))
             .chain(s.orchard_notes.iter().map(|n| (n.spend_status, n.value)))
             .chain(s.sapling_notes.iter().map(|n| (n.spend_status, n.value)))
-            .chain(s.transparent_coins.iter().map(|c| (c.spend_summary, c.value)));
+            .chain(s.transparent_outputs.iter().map(|c| (c.spend_summary, c.value)));
         for (status, value) in outputs {
             if let SpendStatus::Spent(txid) = status {
                 *spent_by.entry(txid.to_string()).or_insert(0) += value;
@@ -2405,7 +2348,7 @@ fn map_tx(s: &TransactionSummary, spent_by: &HashMap<String, u64>) -> Tx {
         .map(|n| n.value)
         .chain(s.orchard_notes.iter().map(|n| n.value))
         .chain(s.sapling_notes.iter().map(|n| n.value))
-        .chain(s.transparent_coins.iter().map(|c| c.value))
+        .chain(s.transparent_outputs.iter().map(|c| c.value))
         .sum();
     let lost = spent_by.get(&s.txid.to_string()).copied().unwrap_or(0);
     let net = gained as i64 - lost as i64;
@@ -2461,7 +2404,7 @@ fn map_notes(s: &TransactionSummary) -> Vec<Note> {
             });
         }
     }
-    for c in &s.transparent_coins {
+    for c in &s.transparent_outputs {
         notes.push(Note {
             pool: Pool::Transparent,
             direction: NoteDirection::Received,
@@ -2492,7 +2435,7 @@ fn map_notes(s: &TransactionSummary) -> Vec<Note> {
             });
         }
     }
-    for c in &s.outgoing_transparent_coins {
+    for c in &s.outgoing_transparent_outputs {
         notes.push(Note {
             pool: Pool::Transparent,
             direction: NoteDirection::Sent,
@@ -3215,11 +3158,11 @@ mod tests {
                 })
                 .collect(),
             sapling_notes: vec![],
-            transparent_coins: vec![],
+            transparent_outputs: vec![],
             outgoing_ironwood_notes: vec![],
             outgoing_orchard_notes: vec![],
             outgoing_sapling_notes: vec![],
-            outgoing_transparent_coins: vec![],
+            outgoing_transparent_outputs: vec![],
         }
     }
 

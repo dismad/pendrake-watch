@@ -24,6 +24,7 @@ export type WalletData = {
   error: string | null;
   /** Re-fetch wallet + balances/txs/sync without a full page reload. */
   reload: () => Promise<void>;
+  caughtUp: boolean;
 };
 
 // Last good snapshot, kept in module scope so a route change (e.g. opening a tx
@@ -35,6 +36,7 @@ const cache: Omit<WalletData, "loaded" | "error" | "reload"> = {
   txs: [],
   sync: null,
   addresses: [],
+  caughtUp: false,
 };
 
 const RELOAD_EVENT = "pendrake-wallet-reload";
@@ -130,6 +132,7 @@ export function useWalletData(): WalletData {
         getTransactions().catch(() => null),
         getSyncStatus().catch(() => null),
       ]);
+      cache.caughtUp = false;
       applySnapshot({
         wallet: state,
         balance: bal,
@@ -154,11 +157,11 @@ export function useWalletData(): WalletData {
         getSyncStatus().catch(() => null),
       ]);
       if (!active) return;
-      if (bal) {
+      if (bal !== null) {
         cache.balance = bal;
         setBalance(bal);
       }
-      if (history) {
+      if (history !== null) {
         cache.txs = history;
         setTxs(history);
       }
@@ -196,7 +199,7 @@ export function useWalletData(): WalletData {
         case "finished":
           cache.sync = ev.status;
           setSync(ev.status);
-          refetch();
+          load();
           break;
         case "transaction":
           refetch();
@@ -237,5 +240,6 @@ export function useWalletData(): WalletData {
     loaded,
     error,
     reload: load,
+    caughtUp: cache.caughtUp,
   };
 }

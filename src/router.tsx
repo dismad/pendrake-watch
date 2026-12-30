@@ -17,6 +17,8 @@ import { ActivityPage } from "@/routes/activity";
 import { NotesPage } from "@/routes/notes";
 import { SettingsPage } from "@/routes/settings";
 import { UnlockPage } from "@/routes/unlock";
+import { Wallets } from "@/routes/wallets";
+import { AggregatePage } from "@/routes/aggregate";
 
 const rootRoute = createRootRoute({
   component: RootLayout,
@@ -99,11 +101,25 @@ const unlockRoute = createRoute({
   component: UnlockPage,
 });
 
+const walletsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/wallets",
+  component: Wallets,
+});
+
+const aggregateRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/aggregate",
+  component: AggregatePage,
+});
+
 const routeTree = rootRoute.addChildren([
   indexRoute,
   aboutRoute,
   onboardingRoute,
   unlockRoute,
+  walletsRoute,
+  aggregateRoute,
   appLayoutRoute.addChildren([
     dashboardRoute,
     poolsRoute,

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 
@@ -258,6 +258,7 @@ fn method_may_spawn(method: &str) -> bool {
             | "importUfvk"
             | "unlock"
             | "syncWallet"
+            | "syncAllWallets"
             | "selectWallet"
             | "removeWallet"
             | "setIndexer"
@@ -566,6 +567,26 @@ async fn select_wallet(id: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn capture_qr_frame() -> Result<String, String> {
+    use std::process::Command;
+    // Capture a single frame from the default camera.
+    let output = Command::new("ffmpeg")
+        .args(["-f", "v4l2", "-i", "/dev/video0", "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
+        .output()
+        .map_err(|e| format!("ffmpeg failed: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("ffmpeg error: {}", String::from_utf8_lossy(&output.stderr)));
+    }
+    use base64::Engine;
+    Ok(base64::engine::general_purpose::STANDARD.encode(&output.stdout))
+}
+
+#[tauri::command]
+async fn sync_all_wallets() -> Result<Value, String> {
+    request("syncAllWallets", json!({})).await
+}
+
+#[tauri::command]
 async fn sync_wallet(id: Option<String>) -> Result<Value, String> {
     request("syncWallet", serde_json::json!({ "id": id })).await
 }
@@ -654,6 +675,20 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             use tauri_plugin_deep_link::DeepLinkExt;
+            use tauri::webview::{PermissionKind, PermissionResponse, WebviewWindowBuilder};
+            // Create the main window with camera permission granted.
+            let _window = WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
+                .title("pendrake-watch")
+                .inner_size(1280.0, 800.0)
+                .min_inner_size(1100.0, 720.0)
+                .on_permission_request(|_webview, kind| {
+                    match kind {
+                        PermissionKind::Camera | PermissionKind::Microphone => PermissionResponse::Allow,
+                        _ => PermissionResponse::Default,
+                    }
+                })
+                .build()
+                .expect("failed to create main window");
             // Register the scheme at runtime so non-installed dev builds on
             // Linux/Windows still receive pendrake:// URLs. macOS uses the
             // Info.plist registration from tauri.conf.json.
@@ -696,6 +731,8 @@ pub fn run() {
             list_wallets,
             select_wallet,
             sync_wallet,
+            sync_all_wallets,
+            capture_qr_frame,
             set_wallet_label,
             set_keep_running_in_background,
             get_keep_running_in_background,

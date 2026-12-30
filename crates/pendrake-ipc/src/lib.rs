@@ -132,6 +132,8 @@ pub struct WalletSummary {
     pub network: Network,
     pub birthday_height: u32,
     pub active: bool,
+    /// Whether the wallet file on disk is encrypted.
+    pub encrypted: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -474,6 +476,8 @@ pub enum SyncEvent {
     },
     /// The round reached the chain tip; `status` is the terminal idle snapshot.
     Finished { status: SyncStatus },
+    /// Aggregate sync progress across all wallets.
+    AggregateProgress { synced: u32, total: u32 },
     /// The round failed; the GUI shows the message and waits for the next round.
     /// `unreachable` is set only for a connectivity failure to the Indexer, gating
     /// the "Change server" CTA (AUZ-47).
