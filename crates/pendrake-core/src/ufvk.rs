@@ -37,7 +37,8 @@ impl std::error::Error for UfvkError {}
 
 /// Decode a UFVK into its identity, or explain why it can't be used.
 pub fn parse_ufvk(input: &str) -> Result<UfvkIdentity, UfvkError> {
-    let (net, ufvk) =
+    // zcash_address 0.15 / zingolib 9.0: decode now returns (NetworkType, Revision, Ufvk)
+    let (net, _revision, ufvk) =
         Ufvk::decode(input.trim()).map_err(|e| UfvkError::Malformed(e.to_string()))?;
 
     let network = match net {
@@ -56,7 +57,7 @@ pub fn parse_ufvk(input: &str) -> Result<UfvkIdentity, UfvkError> {
                 pools.push(Pool::Ironwood);
             }
             Fvk::Sapling(_) => pools.push(Pool::Sapling),
-            Fvk::P2pkh(_) => pools.push(Pool::Transparent),
+            Fvk::P2pkh(_) | Fvk::P2sh(_) => pools.push(Pool::Transparent),
             Fvk::Unknown { .. } => {}
         }
     }

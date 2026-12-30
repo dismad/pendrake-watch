@@ -3,7 +3,7 @@
 //!
 //! The Initial scan is the interval `synced_height < target`, where the target N is
 //! the chain tip pinned at import. Transactions found there are recorded silently.
-//! Once the wallet is live (`synced_height >= target`) each freshly seen txid
+//! Once the wallet is live `synced_height >= target`) each freshly seen txid
 //! notifies. The seen-set is persisted so a restart never re-notifies a txid, and
 //! the live edge is held in memory (initialized from the heights), so a process
 //! killed mid-scan resumes in the Initial scan with nothing to recover.
@@ -15,7 +15,7 @@ use std::sync::Mutex;
 /// What a detected transaction should trigger.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Disposition {
-    /// Live and freshly seen: show the toast, then call [`NotificationPolicy::mark_notified`].
+    /// Live and freshly seen: show the toast, then call `NotificationPolicy::mark_notified`].
     Notify,
     /// In the Initial scan: recorded silently, no toast.
     Silent,
@@ -72,6 +72,10 @@ impl NotificationPolicy {
     /// scan from firing the crossing early: judged against the true start, a wallet
     /// that began behind the target stays not-yet-live until the scan reaches the
     /// tip, instead of the moment `synced_height` first races past N.
+    ///
+    /// Currently unused: the 9.0 event stream that called this was removed.
+    /// Kept so the crossing logic can be re-armed if batch events return.
+    #[allow(dead_code)]
     pub fn seed_live(&self, synced_height: u32, target: u32) {
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         if live.is_none() {
